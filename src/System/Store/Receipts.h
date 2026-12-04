@@ -634,10 +634,12 @@ static HRESULT receipt_metadata_fetch( const char *id, const char *market, const
 }
 
 // One product document only, confined to this operation/market/language. Keep
-// original SKU/error order; changing products evicts before the next fetch.
+// original SKU/error order for broad queries; changing products evicts before
+// the next fetch. Targeted license queries project only their requested product.
 static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 license_count, UINT32 kinds,
                                       const char *market, const char *language, xmlNodePtr response_root,
-                                      LONG *canceled, ULONGLONG deadline, BOOL skip_unlisted_skus = FALSE )
+                                      LONG *canceled, ULONGLONG deadline, BOOL skip_unlisted_skus = FALSE,
+                                      const char *target_product = nullptr )
 {
     BYTE *bytes = nullptr;
     SIZE_T size = 0;
@@ -647,6 +649,7 @@ static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 l
     {
         if ( InterlockedCompareExchange( canceled, 0, 0 ) ) { hr = E_ABORT; break; }
         if ( GetTickCount64() >= deadline ) { hr = HRESULT_FROM_WIN32( ERROR_TIMEOUT ); break; }
+        if ( target_product && strcmp( target_product, licenses[i].id ) ) continue;
         if ( strcmp( previous, licenses[i].id ) )
         {
             free( bytes ); bytes = nullptr; size = 0;
@@ -654,16 +657,19 @@ static HRESULT receipt_metadata_rows( struct receipt_license *licenses, UINT32 l
             if ( SUCCEEDED( hr ) ) memcpy( previous, licenses[i].id, sizeof( previous ) );
         }
         if ( SUCCEEDED( hr ) )
-            hr = receipt_metadata_parse( &licenses[i], kinds, bytes, size, response_root, skip_unlisted_skus );
+            hr = receipt_metadata_parse( &licenses[i], kinds, bytes, size, response_root,
+                                         skip_unlisted_skus || target_product != nullptr );
         xodus_store_license_note( "store-entitled-metadata", hr );
         if ( FAILED( hr ) ) break;
+        if ( target_product && hr == S_FALSE ) hr = S_OK;
     }
     free( bytes );
     return hr;
 }
 
 static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entitled_snapshot **out,
-                               BOOL include_collection_data = FALSE, BOOL skip_unlisted_skus = FALSE )
+                               BOOL include_collection_data = FALSE, BOOL skip_unlisted_skus = FALSE,
+                               const char *target_product = nullptr )
 {
     xmlDocPtr doc = NULL, result = NULL;
     xmlNodePtr root, node, response_root;
@@ -671,11 +677,14 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     struct receipt_license licenses[ENTITLED_MAX_PRODUCTS];
     receipt_certificate_cache certificate_cache = {};
     UINT32 count = 0, license_count = 0, i, j, batch;
-    UINT64 kinds, expiry = UINT64_MAX, proof_until = 0;
+    UINT64 kinds, expiry, inventory_expiry = UINT64_MAX, receipt_expiry = UINT64_MAX, proof_until = 0;
     ULONGLONG deadline = GetTickCount64() + 120000;
     char number[32];
     HRESULT hr = E_UNEXPECTED, com = CoInitializeEx( NULL, COINIT_MULTITHREADED );
     *out = NULL;
+    /* Targeted callers must retain the signed SKU end date; collection joins
+     * belong to broad queries and may replace that projected field. */
+    if ( target_product && ( include_collection_data || !entitled_id( target_product ) ) ) goto done;
     doc = xmlReadMemory( request, strlen( request ), NULL, NULL, XML_PARSE_NONET );
     if ( !doc ) goto done;
     root = xmlDocGetRootElement( doc );
@@ -688,6 +697,11 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         }
     for ( i = 0; i < count; i++ )
         if ( !entitled_id( ids[i] ) ) goto done;
+    if ( target_product )
+    {
+        for ( i = 0; i < count && strcmp( target_product, ids[i] ); ++i ) {}
+        if ( i == count ) goto done;
+    }
     market = entitled_text( root, "Market" );
     language = entitled_text( root, "Language" );
     if ( !market || strlen( market ) != 2 || !language || strlen( language ) > 35 ||
@@ -743,8 +757,8 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
         }
         if ( SUCCEEDED( hr ) )
         {
-            if ( token_expiry < expiry ) expiry = token_expiry;
-            hr = receipt_inventory( claim, ( const char ** )ids, count, licenses, &license_count, &expiry );
+            receipt_expiry = std::min( receipt_expiry, token_expiry );
+            hr = receipt_inventory( claim, ( const char ** )ids, count, licenses, &license_count, &inventory_expiry );
             if ( SUCCEEDED( hr ) && include_collection_data )
                 hr = receipt_apply_collection( &collection, ( const char ** )ids, count, licenses, license_count );
             xodus_store_license_note( "store-entitled-inventory", hr );
@@ -765,9 +779,12 @@ static HRESULT entitled_fetch( const char *request, LONG *canceled, struct entit
     xmlDocSetRootElement( result, response_root );
     xmlNewTextChild( response_root, NULL, BAD_CAST "HResult", BAD_CAST "0" );
     hr = receipt_metadata_rows( licenses, license_count, kinds, market, language, response_root, canceled, deadline,
-                               skip_unlisted_skus );
+                                skip_unlisted_skus, target_product );
     if ( FAILED( hr ) ) goto done;
-    proof_until = expiry;
+    /* Preview/acquisition still clamp to the selected signed SKU's end date,
+     * without letting an unrelated inventory row expire that product. */
+    proof_until = target_product ? receipt_expiry : std::min( receipt_expiry, inventory_expiry );
+    expiry = proof_until;
     if ( expiry > ( UINT64 )time( NULL ) + 60 ) expiry = ( UINT64 )time( NULL ) + 60;
     snprintf( number, sizeof( number ), "%llu", ( unsigned long long )expiry );
     xmlNewTextChild( response_root, NULL, BAD_CAST "ValidUntil", BAD_CAST number );
@@ -800,4 +817,10 @@ done:
     if ( result ) xmlFreeDoc( result );
     if ( SUCCEEDED( com ) ) CoUninitialize();
     return hr;
+}
+
+static HRESULT entitled_fetch_for_product( const char *request, LONG *canceled, struct entitled_snapshot **out,
+                                          const char *store_id )
+{
+    return entitled_fetch( request, canceled, out, FALSE, FALSE, store_id );
 }
