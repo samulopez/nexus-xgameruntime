@@ -347,6 +347,19 @@ static void actual_runtime( const char *child, BOOL knownGame = TRUE )
         ( package )->Release();
         return;
     }
+    IXPackageImpl *legacy = nullptr;
+    CHECK( "runtime-query-package-class-as-iid", query( CLSID_XPackageImpl, CLSID_XPackageImpl,
+           reinterpret_cast<void **>( &legacy ) ) == S_OK && legacy == package );
+    if ( legacy ) legacy->Release();
+    IUnknown *unknown = nullptr;
+    CHECK( "runtime-query-package-iunknown", query( CLSID_XPackageImpl, IID_IUnknown,
+           reinterpret_cast<void **>( &unknown ) ) == S_OK && unknown );
+    if ( unknown ) unknown->Release();
+    void *unrelated = package;
+    CHECK( "runtime-query-package-unrelated-iid-rejected", query( CLSID_XPackageImpl, IID_IXStoreImpl,
+           &unrelated ) == E_NOINTERFACE && !unrelated );
+    CHECK( "runtime-query-package-legacy-null-output-rejected", query( CLSID_XPackageImpl, CLSID_XPackageImpl,
+           nullptr ) == E_POINTER );
     chunk_order( package, "00000001111122223333444444444444", S_OK );
     {
         WCHAR root[MAX_PATH], file[MAX_PATH];
@@ -1574,7 +1587,7 @@ static void test_layout_size()
             XPackageChunkAvailability availability;
             HRESULT hr = !doc || !chunk || !snapshot
                              ? E_OUTOFMEMORY
-                             : chunks_files( root, chunk, snapshot, 0, &availability, FALSE );
+                             : chunks_files( root, chunk, snapshot, 0, &availability, FALSE, FALSE );
             CHECK( "layout-groups-chunk-bound",
                    in_chunk > CHUNKS_FILE_GROUPS_MAX ? hr == HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) : hr == S_OK );
             /* The counter is incremented before the bound is compared, so a
@@ -1615,7 +1628,7 @@ static void test_layout_size()
         XPackageChunkAvailability availability;
         CHECK( "layout-groups-traversal-rejected",
                doc && chunk && snapshot &&
-                   chunks_files( root, chunk, snapshot, 0, &availability, FALSE ) ==
+                   chunks_files( root, chunk, snapshot, 0, &availability, FALSE, FALSE ) ==
                        HRESULT_FROM_WIN32( ERROR_INVALID_DATA ) );
         chunks_free( snapshot );
         if ( doc ) xmlFreeDoc( doc );
@@ -1647,6 +1660,183 @@ static void test_layout_size()
     free( text );
 }
 
+static void test_deployed_dlc_containers()
+{
+    configure( main_config );
+    const char *masters[] = { "ShatteredSpace", "SFBGS050" };
+    for ( unsigned i = 0; i < 2; ++i )
+    {
+        /* Reduced page/file groups from #517 with synthetic file contents. */
+        const WCHAR *name = i ? L"flat-armada" : L"flat-shattered";
+        WCHAR root[MAX_PATH], data[MAX_PATH], file[MAX_PATH], path[MAX_PATH], manifest[MAX_PATH], nested[MAX_PATH];
+        content_package package{};
+        fixture( name, i ? "Nexus.Armada" : "Nexus.Shattered", i ? "D0000000000C" : "D0000000000B",
+                 "Nexus.Base", "B00000000001", 0x81 + i, FALSE );
+        content_join( folder, name, root );
+        content_join( root, L"Data", data );
+        CHECK( "deployed-dlc-data", CreateDirectoryW( data, NULL ) );
+        swprintf( path, MAX_PATH, L"layout_%08x-1111-2222-3333-444444444444.xml", 0x81 + i );
+        content_join( root, path, manifest );
+        std::string header = "<Package><Chunk Id=\"1001\" Tags=\"OmitFromDisc\">"
+            "<FileGroup SourcePath=\".\\\" DestinationPath=\".\\Data\" Include=\"DelocalizedESM\\";
+        header += masters[i];
+        header += "*.esm\"/>";
+        if ( i )
+            header += R"(<FileGroup SourcePath=".\" DestinationPath=".\Data" Include="DelocalizedESM\BlueprintShips-SFBGS050*.esm"/>)";
+        header += R"(<FileGroup SourcePath=".\" DestinationPath=".\Data" Include="* - Main*.ba2"/></Chunk>)";
+        const std::string layout = header + R"(<Chunk Id="1002" Marker="Launch">
+            <FileGroup SourcePath="." DestinationPath="." Include="*.Config"/>
+            <FileGroup SourcePath="." DestinationPath="." Include="*.xvd"/></Chunk></Package>)";
+        write_text( manifest, layout.c_str() );
+
+        const WCHAR *first = i ? L"SFBGS050.esm" : L"ShatteredSpace.esm";
+        const WCHAR *last = i ? L"BlueprintShips-SFBGS050.esm" : first;
+        content_join( data, first, path ); write_text( path, "master" );
+        if ( i ) { content_join( data, last, path ); write_text( path, "ships" ); }
+        content_join( data, L"Fixture - Main.ba2", file ); write_text( file, "archive" );
+        CHECK( "deployed-dlc-discovery", content_load( root, &package ) && package.content );
+        if ( !package.content || !package.identifier[0] ) continue;
+        package_mount_plan plan;
+        const std::wstring target = std::wstring( L"Data\\" ) + last;
+        CHECK( "deployed-dlc-flat-mount-projection",
+               package_mount_read_plan( package, plan ) == S_OK && plan.files.size() == 3 + i &&
+               plan.destinations.count( target ) && plan.files[plan.destinations.at( target )].source == path );
+
+        CHECK( "deployed-dlc-root", SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", root ) );
+        chunk_snapshot *snapshot = NULL;
+        CHECK( "deployed-dlc-chunks-ready", chunks_load( package.identifier, TRUE, &snapshot ) == S_OK &&
+               snapshot && snapshot->count == 2 && snapshot->file_count == 3 + i &&
+               snapshot->chunks[0].availability == XPackageChunkAvailability::Ready &&
+               snapshot->chunks[1].availability == XPackageChunkAvailability::Ready );
+        chunks_free( snapshot );
+
+        content_package rejected{};
+        CHECK( "deployed-dlc-remove-essential-master", DeleteFileW( path ) );
+        package_mount_plan missing_master;
+        CHECK( "deployed-dlc-missing-essential-master",
+               !content_load( root, &rejected ) && FAILED( package_mount_read_plan( package, missing_master ) ) );
+        write_text( path, "master restored" );
+        CHECK( "deployed-dlc-remove-essential-archive", DeleteFileW( file ) );
+        package_mount_plan missing_archive;
+        CHECK( "deployed-dlc-missing-essential-archive",
+               !content_load( root, &rejected ) && FAILED( package_mount_read_plan( package, missing_archive ) ) );
+        write_text( file, "archive restored" );
+
+        content_join( data, L"DelocalizedESM", nested );
+        CHECK( "deployed-dlc-nested-declared", CreateDirectoryW( nested, NULL ) );
+        CHECK( "deployed-dlc-no-flat-fallback-when-directory-exists", !content_load( root, &rejected ) );
+        CHECK( "deployed-dlc-remove-empty-directory", RemoveDirectoryW( nested ) );
+        const std::string wrong_chunk = header + R"(<Chunk Id="1002" Marker="Other">
+            <FileGroup SourcePath="." DestinationPath="." Include="*.Config"/>
+            <FileGroup SourcePath="." DestinationPath="." Include="*.xvd"/></Chunk></Package>)";
+        write_text( manifest, wrong_chunk.c_str() );
+        CHECK( "deployed-dlc-required-xvd-outside-launch", !content_load( root, &rejected ) );
+        write_text( manifest, layout.c_str() );
+        content_join( root, L"container.xvd", file ); write_text( file, "synthetic container" );
+        package_mount_plan with_xvd;
+        CHECK( "deployed-dlc-present-xvd-not-omitted",
+               content_load( root, &rejected ) && package_mount_read_plan( package, with_xvd ) == S_OK &&
+               with_xvd.files.size() == 4 + i && with_xvd.destinations.count( L"container.xvd" ) );
+        CHECK( "deployed-dlc-present-xvd-counted",
+               chunks_load( package.identifier, TRUE, &snapshot ) == S_OK && snapshot &&
+               snapshot->chunks[1].availability == XPackageChunkAvailability::Ready && snapshot->file_count == 4 + i );
+        chunks_free( snapshot );
+        CHECK( "deployed-dlc-remove-container-file", DeleteFileW( file ) );
+        CHECK( "deployed-dlc-wrong-container-type-created", CreateDirectoryW( file, NULL ) );
+        package_mount_plan wrong_container;
+        CHECK( "deployed-dlc-present-container-must-be-file",
+               !content_load( root, &rejected ) && FAILED( package_mount_read_plan( package, wrong_container ) ) );
+        CHECK( "deployed-dlc-remove-container-directory", RemoveDirectoryW( file ) );
+        write_text( file, "synthetic container" );
+
+        content_join( root, L"DelocalizedESM", nested );
+        CHECK( "deployed-dlc-source-directory", CreateDirectoryW( nested, NULL ) );
+        content_join( nested, first, path ); write_text( path, "source master" );
+        if ( i ) { content_join( nested, last, path ); write_text( path, "source ships" ); }
+        content_join( root, L"Fixture - Main.ba2", file ); write_text( file, "source archive" );
+        package_mount_plan hybrid;
+        CHECK( "deployed-dlc-complete-declared-source-wins-over-flat",
+               content_load( root, &rejected ) && !rejected.extracted_layout &&
+               package_mount_read_plan( package, hybrid ) == S_OK && hybrid.destinations.count( target ) &&
+               hybrid.files[hybrid.destinations.at( target )].source == path );
+        content_join( root, L"Data-not-deployed", path );
+        CHECK( "deployed-dlc-hide-destination", MoveFileW( data, path ) );
+        CHECK( "deployed-dlc-source-only-detects-and-keeps-legacy-chunk-status",
+               content_load( root, &rejected ) && chunks_load( package.identifier, FALSE, &snapshot ) == S_OK &&
+               snapshot && snapshot->chunks[0].availability == XPackageChunkAvailability::Unavailable );
+        chunks_free( snapshot );
+    }
+    SetEnvironmentVariableW( L"XODUS_CONTENT_ROOTS", NULL );
+}
+
+static void test_launcher_layout_record()
+{
+    fixture( L"launcher-layout", "Nexus.LauncherLayout", "D0000000000F", "Nexus.Base", "B00000000001", 0x83, FALSE );
+    WCHAR root[MAX_PATH], layout[MAX_PATH], source[MAX_PATH], source_file[MAX_PATH], data[MAX_PATH], data_file[MAX_PATH];
+    content_join( folder, L"launcher-layout", root );
+    content_join( root, L"layout_00000083-1111-2222-3333-444444444444.xml", layout );
+    content_join( root, L"Source", source );
+    content_join( root, L"Data", data );
+    CHECK( "launcher-layout-source-directory", CreateDirectoryW( source, NULL ) );
+    CHECK( "launcher-layout-data-directory", CreateDirectoryW( data, NULL ) );
+    content_join( source, L"content.pak", source_file );
+    content_join( data, L"content.pak", data_file );
+    write_text( source_file, "source payload" );
+    write_text( data_file, "destination payload" );
+
+    /* Pad past the ordinary XML limit to exercise the shared layout reader. */
+    const std::string xml = std::string( CONTENT_XML_LIMIT, ' ' ) +
+        R"(<Package><Chunk Id="Registration"><FileGroup SourcePath="." DestinationPath="" Include="resources.pri"/>)"
+        R"(<FileGroup SourcePath="MissingSrc" DestinationPath="MissingDst" Include="*.blk"/></Chunk>)"
+        R"(<Chunk Id="1001"><FileGroup SourcePath="Source" DestinationPath="Data" Include="content.pak"/></Chunk></Package>)";
+    constexpr WCHAR digest[] = L"c6830702cd11ff1e49952885ab0e4780bb1403359f5b3adf44f29c9263e85b22";
+    write_text( layout, xml.c_str() );
+
+    content_package package{}, rejected{};
+    wcscpy( package.path, root );
+    strcpy( package.identifier, "00000083111122223333444444444444" );
+    SetEnvironmentVariableW( L"XODUS_CONTENT_LAYOUTS", NULL );
+    package_mount_plan unrecorded;
+    CHECK( "launcher-layout-unrecorded-omissions-rejected",
+           !content_load( root, &rejected ) && FAILED( package_mount_read_plan( package, unrecorded ) ) );
+
+    std::wstring mask = L"03" + std::wstring( 62, L'0' );
+    std::wstring record = std::wstring( root ) + L"|s|" + mask + L"|" + digest;
+    CHECK( "launcher-layout-record-set", SetEnvironmentVariableW( L"XODUS_CONTENT_LAYOUTS", record.c_str() ) );
+    CHECK( "launcher-layout-discovered", content_load( root, &package ) );
+    package_mount_plan verified;
+    CHECK( "launcher-layout-source-record-controls-mount",
+           package_mount_read_plan( package, verified ) == S_OK && verified.groups == 3 && verified.files.size() == 1 &&
+           verified.files[0].source == source_file && verified.files[0].destination == LR"(Data\content.pak)" );
+
+    write_text( layout, ( xml + " " ).c_str() );
+    package_mount_plan stale;
+    CHECK( "launcher-layout-changed-bytes-rejected",
+           !content_load( root, &rejected ) && FAILED( package_mount_read_plan( package, stale ) ) );
+    write_text( layout, xml.c_str() );
+
+    CHECK( "launcher-layout-required-source-removed", DeleteFileW( source_file ) );
+    mask[1] = L'7';
+    record = std::wstring( root ) + L"|s|" + mask + L"|" + digest;
+    CHECK( "launcher-layout-extra-omission-set", SetEnvironmentVariableW( L"XODUS_CONTENT_LAYOUTS", record.c_str() ) );
+    package_mount_plan missing;
+    CHECK( "launcher-layout-required-file-cannot-be-omitted",
+           !content_load( root, &rejected ) && FAILED( package_mount_read_plan( package, missing ) ) );
+
+    CHECK( "launcher-layout-record-cleared", SetEnvironmentVariableW( L"XODUS_CONTENT_LAYOUTS", NULL ) );
+    WCHAR pri[MAX_PATH], block_dir[MAX_PATH], block_file[MAX_PATH];
+    content_join( root, L"resources.pri", pri );
+    content_join( root, L"MissingDst", block_dir );
+    content_join( block_dir, L"present.blk", block_file );
+    CHECK( "launcher-layout-block-directory", CreateDirectoryW( block_dir, NULL ) );
+    write_text( pri, "registration resources" );
+    write_text( block_file, "block payload" );
+    package_mount_plan complete;
+    CHECK( "launcher-layout-complete-tree-without-record",
+           content_load( root, &package ) && package_mount_read_plan( package, complete ) == S_OK &&
+           complete.files.size() == 3 );
+}
+
 int main( int argc, char **argv )
 {
     WCHAR temporary[MAX_PATH];
@@ -1665,6 +1855,18 @@ int main( int argc, char **argv )
     GetTempPathW( MAX_PATH, temporary );
     swprintf( folder, MAX_PATH, L"%lsnexus-content-%lu-%lu", temporary, GetCurrentProcessId(), GetTickCount() );
     CHECK( "fixture-directory", CreateDirectoryW( folder, NULL ) );
+    if ( argc == 2 && !strcmp( argv[1], "--launcher-layout-only" ) )
+    {
+        test_launcher_layout_record();
+        printf( "CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
+    if ( argc == 2 && !strcmp( argv[1], "--deployed-dlc-containers-only" ) )
+    {
+        test_deployed_dlc_containers();
+        printf( "CHECKS %u FAILURES %u\n", checks, failures );
+        return failures ? 1 : 0;
+    }
     if ( argc == 2 && !strcmp( argv[1], "--dlc-inputs-only" ) )
     {
         test_mount_exclude();
@@ -1700,6 +1902,8 @@ int main( int argc, char **argv )
     test_deployed_destination();
     test_deployed_host_source();
     test_layout_size();
+    test_deployed_dlc_containers();
+    test_launcher_layout_record();
     printf( "CHECKS %u FAILURES %u\n", checks, failures );
     return failures ? 1 : 0;
 }
