@@ -192,7 +192,7 @@ static BOOL package_mount_excluded( const std::vector<std::wstring> &parts, cons
 }
 
 static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT depth, package_mount_plan &plan,
-                                      enum content_layout_coordinate coordinate, const content_layout_hint &hint )
+                                      enum content_layout_coordinate coordinate )
 {
     if ( depth > 16 )
         return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
@@ -202,14 +202,13 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             continue;
         if ( !strcmp( ( char * )node->name, "FileGroup" ) )
         {
-            char source[MAX_PATH], include[MAX_PATH], prefix[MAX_PATH];
-            const char *pattern;
+            char source[MAX_PATH], include[MAX_PATH];
             std::unique_ptr<xmlChar, xmlFreeFunc> destination( xmlGetProp( node, BAD_CAST "DestinationPath" ),
                                                                xmlFree );
             std::unique_ptr<xmlChar, xmlFreeFunc> exclude( xmlGetProp( node, BAD_CAST "Exclude" ), xmlFree );
             std::vector<std::wstring> exclude_parts;
             std::wstring source_relative, destination_relative, include_directory, directory;
-            if ( ++plan.groups > CONTENT_LAYOUT_MAX_GROUPS )
+            if ( ++plan.groups > 256 )
                 return HRESULT_FROM_WIN32( ERROR_MORE_DATA );
             /* A producer may emit the optional attribute with an empty value.
              * The launcher treats absent or empty Exclude as no exclusions. */
@@ -217,12 +216,12 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
                  !package_mount_exclude_parts( ( const char * )exclude.get(), exclude_parts ) )
                 return E_INVALIDARG;
             if ( !content_text( node, "Include", include, sizeof( include ) ) ||
-                 !content_relative( include, TRUE ) ||
-                 !content_include_parts( include, prefix, sizeof( prefix ), &pattern ) )
+                 !content_relative( include, TRUE ) )
                 return E_INVALIDARG;
             if ( destination )
             {
-                if ( !package_mount_relative( ( const char * )destination.get(), TRUE, destination_relative ) )
+                if ( !*destination.get() ||
+                     !package_mount_relative( ( char * )destination.get(), TRUE, destination_relative ) )
                     return E_INVALIDARG;
             }
             else if ( content_text( node, "SourcePath", source, sizeof( source ) ) )
@@ -233,7 +232,7 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             }
             else
                 return E_INVALIDARG;
-            if ( coordinate == CONTENT_LAYOUT_DESTINATION || coordinate == CONTENT_LAYOUT_EXTRACTED )
+            if ( coordinate == CONTENT_LAYOUT_DESTINATION )
             {
                 /* An already deployed tree is projected onto its own destination
                  * paths; SourcePath is the build-machine coordinate then. */
@@ -242,15 +241,15 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             else if ( !content_text( node, "SourcePath", source, sizeof( source ) ) ||
                       !package_mount_relative( source, TRUE, source_relative ) )
                 return E_INVALIDARG;
-            if ( content_skip_layout_group( hint, plan.groups - 1, node, pattern, !!*prefix ) )
+            char *last = strrchr( include, '\\' ), *slash = strrchr( include, '/' );
+            if ( !last || ( slash && slash > last ) )
+                last = slash;
+            const char *pattern = include;
+            if ( last )
             {
-                HRESULT hr = package_mount_collect( root, node->children, depth + 1, plan, coordinate, hint );
-                if ( FAILED( hr ) ) return hr;
-                continue;
-            }
-            if ( *prefix )
-            {
-                if ( !package_mount_relative( prefix, FALSE, include_directory ) )
+                *last = 0;
+                pattern = last + 1;
+                if ( !package_mount_relative( include, FALSE, include_directory ) )
                     return E_INVALIDARG;
                 if ( !source_relative.empty() && !include_directory.empty() )
                     source_relative += L'\\';
@@ -258,36 +257,22 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             }
             WCHAR wide_pattern[MAX_PATH];
             if ( !*pattern || strchr( pattern, '%' ) ||
-                 !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pattern, -1, wide_pattern, MAX_PATH ) )
+                 !MultiByteToWideChar( CP_UTF8, MB_ERR_INVALID_CHARS, pattern, -1, wide_pattern, MAX_PATH ) ||
+                 !package_mount_directory( root, source_relative, directory ) )
                 return E_INVALIDARG;
-            if ( coordinate == CONTENT_LAYOUT_EXTRACTED && content_flat_esm_group( node, prefix, pattern ) )
-            {
-                WCHAR resolved[MAX_PATH];
-                if ( !content_esm_directory( root, destination_relative.c_str(), resolved ) ) return E_INVALIDARG;
-                directory = resolved;
-            }
-            else if ( !package_mount_directory( root, source_relative, directory ) ) return E_INVALIDARG;
             std::wstring search = directory + L"\\" + wide_pattern;
             if ( search.size() >= MAX_PATH )
                 return E_INVALIDARG;
             WIN32_FIND_DATAW found;
             package_mount_find find;
-            const BOOL optional = coordinate == CONTENT_LAYOUT_EXTRACTED && content_optional_launch_xvd( node, prefix, pattern );
             find.value = FindFirstFileW( search.c_str(), &found );
             if ( find.value == INVALID_HANDLE_VALUE )
-            {
-                // No child nodes are permitted by the optional declaration.
-                if ( optional && GetLastError() == ERROR_FILE_NOT_FOUND ) continue;
                 return HRESULT_FROM_WIN32( GetLastError() );
-            }
             BOOL any = FALSE;
             do
             {
                 if ( found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY )
-                {
-                    if ( optional ) return E_ACCESSDENIED;
                     continue;
-                }
                 if ( found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT )
                     return E_ACCESSDENIED;
                 if ( !exclude_parts.empty() &&
@@ -323,7 +308,7 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
             if ( !any )
                 return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
         }
-        HRESULT hr = package_mount_collect( root, node->children, depth + 1, plan, coordinate, hint );
+        HRESULT hr = package_mount_collect( root, node->children, depth + 1, plan, coordinate );
         if ( FAILED( hr ) )
             return hr;
     }
@@ -332,23 +317,34 @@ static HRESULT package_mount_collect( const WCHAR *root, xmlNodePtr node, UINT d
 
 static HRESULT package_mount_read_plan( const content_package &package, package_mount_plan &plan )
 {
-    WCHAR file[MAX_PATH];
+    WCHAR pattern[MAX_PATH], file[MAX_PATH];
+    if ( !content_join( package.path, L"layout_*.xml", pattern ) )
+        return E_INVALIDARG;
+    WIN32_FIND_DATAW found;
+    package_mount_find find;
+    find.value = FindFirstFileW( pattern, &found );
+    if ( find.value == INVALID_HANDLE_VALUE )
+        return HRESULT_FROM_WIN32( GetLastError() );
     char id[33];
-    HRESULT hr = content_find_layout( package.path, file, id );
-    if ( FAILED( hr ) ) return hr;
-    if ( strcmp( id, package.identifier ) ) return E_INVALIDARG;
-    content_layout_hint hint;
-    std::unique_ptr<xmlDoc, decltype( &xmlFreeDoc )> document( content_read_layout( package.path, file, &hint ),
-                                                           &xmlFreeDoc );
+    if ( found.dwFileAttributes & ( FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT ) ||
+         !content_layout_id( found.cFileName, id ) || strcmp( id, package.identifier ) ||
+         !content_join( package.path, found.cFileName, file ) )
+        return E_INVALIDARG;
+    if ( FindNextFileW( find.value, &found ) )
+        return HRESULT_FROM_WIN32( ERROR_INVALID_DATA );
+    if ( GetLastError() != ERROR_NO_MORE_FILES )
+        return HRESULT_FROM_WIN32( GetLastError() );
+    std::unique_ptr<xmlDoc, decltype( &xmlFreeDoc )> document( content_read_xml( file ), &xmlFreeDoc );
     xmlNodePtr root = document ? xmlDocGetRootElement( document.get() ) : NULL;
     if ( !root || strcmp( ( char * )root->name, "Package" ) )
         return E_INVALIDARG;
     try
     {
         enum content_layout_coordinate coordinate;
-        if ( !content_layout_coordinate( package.path, root->children, &coordinate, hint ) )
+        UINT groups = 0;
+        if ( !content_layout_coordinate( package.path, root->children, &coordinate, &groups ) )
             return E_INVALIDARG;
-        hr = package_mount_collect( package.path, root->children, 0, plan, coordinate, hint );
+        HRESULT hr = package_mount_collect( package.path, root->children, 0, plan, coordinate );
         return FAILED( hr ) ? hr : plan.groups && !plan.files.empty() ? S_OK : E_INVALIDARG;
     }
     catch ( const std::bad_alloc & )

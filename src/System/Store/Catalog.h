@@ -556,13 +556,12 @@ static HRESULT catalog_fetch_filtered ( const char *request, LONG *canceled, ent
         if (!filtered_request) hr = E_OUTOFMEMORY;
         else
         {
-            hr = entitled_fetch( (const char *)filtered_request, canceled, &owned,
-                                 { .include_collection_data = true, .skip_unlisted_skus = true } );
+            hr = entitled_fetch( (const char *)filtered_request, canceled, &owned, TRUE, TRUE );
             xmlFree( filtered_request );
         }
     }
     else if ( SUCCEEDED ( hr ) )
-        hr = entitled_fetch ( request, canceled, &owned, { .include_collection_data = true } );
+        hr = entitled_fetch ( request, canceled, &owned, TRUE );
     if ( SUCCEEDED ( hr ) )
         hr = catalog_join_collection ( catalog, owned, filter != nullptr );
     if ( SUCCEEDED ( hr ) )
